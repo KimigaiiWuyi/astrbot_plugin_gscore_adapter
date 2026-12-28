@@ -4,8 +4,8 @@
 - gs_to_components: 把 core 下发的 GsMessage 列表转换为 AstrBot 消息组件;
 - aiocqhttp_send: aiocqhttp(OneBot V11) 平台直发并捕获平台出站 message_id,
   供 recall_message_id 回执(插件侧 `bot.send(msg, wait_recall=True)`)使用;
-- del_msg / execute_ban_user: `excute_delete_message` / `excute_ban_user`
-  控制包的平台 API 落地, 不当普通消息发送.
+- del_msg / execute_ban_user / execute_kick_user: `excute_delete_message` /
+  `excute_ban_user` / `excute_kick_user` 控制包的平台 API 落地, 不当普通消息发送.
 """
 
 import asyncio
@@ -546,34 +546,39 @@ async def qqofficial_send(
         )
 
 
-async def del_msg(context: Context, msg: MessageSend) -> None:
+async def del_msg(context: Context, msg: MessageSend) -> tuple[bool, str]:
     """撤回已发出的消息(对应 core 下发的 excute_delete_message 控制包).
 
     各平台撤回入参不同: OneBot/飞书仅需消息id; Telegram/Discord 需会话定位.
     平台无对应 API 时记 warning, 不误发空消息、不抛异常.
+    返回 (是否成功, 失败原因).
     """
     _data = msg.content[0].data if msg.content else None
     message_id = _data.get("message_id") if isinstance(_data, dict) else None
     if message_id is None:
-        return
+        return False, "缺少 message_id"
     message_id = str(message_id)
 
     platform = context.get_platform_inst(msg.bot_self_id)
     if platform is None:
-        logger.warning(f"[GsCore] 撤回消息失败: 未找到平台实例 {msg.bot_self_id}")
-        return
+        reason = f"未找到平台实例 {msg.bot_self_id}"
+        logger.warning(f"[GsCore] 撤回消息失败: {reason}")
+        return False, reason
     name = platform.meta().name
     try:
         if name == "aiocqhttp":
             bot = cast("AiocqhttpAdapter", platform).get_client()
             await bot.delete_msg(message_id=int(message_id))
-        elif name == "telegram":
+            return True, ""
+        if name == "telegram":
             # group_id 可能为 chat_id#thread_id 形态, 撤回仅需 chat_id
             chat_id = (msg.target_id or "").split("#")[0]
-            if chat_id:
-                tg_bot = cast("TelegramPlatformAdapter", platform).get_client()
-                await tg_bot.delete_message(chat_id=chat_id, message_id=int(message_id))
-        elif name == "lark":
+            if not chat_id:
+                return False, "缺少 chat_id"
+            tg_bot = cast("TelegramPlatformAdapter", platform).get_client()
+            await tg_bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+            return True, ""
+        if name == "lark":
             from lark_oapi.api.im.v1 import (  # pyright: ignore[reportMissingImports]
                 DeleteMessageRequest,
             )
@@ -581,39 +586,46 @@ async def del_msg(context: Context, msg: MessageSend) -> None:
             request = DeleteMessageRequest.builder().message_id(message_id).build()
             lark_api = cast("LarkPlatformAdapter", platform).lark_api
             await lark_api.im.v1.message.adelete(request)
-        elif name == "discord":
+            return True, ""
+        if name == "discord":
             client = cast("DiscordPlatformAdapter", platform).client
             channel_id = int((msg.target_id or "").split("_")[-1])
             channel = client.get_channel(channel_id) or await client.fetch_channel(
                 channel_id
             )
             await channel.get_partial_message(int(message_id)).delete()
-        else:
-            logger.warning(f"[GsCore] 平台 {name} 暂不支持撤回消息")
+            return True, ""
+        reason = f"平台 {name} 暂不支持撤回消息"
+        logger.warning(f"[GsCore] {reason}")
+        return False, reason
     except Exception as e:
-        logger.warning(f"[GsCore] 撤回消息失败({name}): {e}")
+        reason = str(e) or type(e).__name__
+        logger.warning(f"[GsCore] 撤回消息失败({name}): {reason}")
+        return False, reason
 
 
-async def execute_ban_user(platform: Platform | None, data: Any) -> None:
+async def execute_ban_user(platform: Platform | None, data: Any) -> tuple[bool, str]:
     """禁言群成员(对应 core 下发的 excute_ban_user 段).
 
-    duration 单位秒, 0 表示解除禁言; 兼容 int 与纯数字串, 非法值静默跳过.
+    duration 单位秒, 0 表示解除禁言; 兼容 int 与纯数字串, 非法值返回失败.
+    返回 (是否成功, 失败原因).
     """
     if not isinstance(data, dict):
-        return
+        return False, "控制包参数无效"
     user_id = data.get("user_id")
     group_id = data.get("group_id")
     duration = data.get("duration")
     if user_id is None or group_id is None:
-        return
-    if not (
+        return False, "缺少 user_id 或 group_id"
+    if isinstance(duration, bool) or not (
         isinstance(duration, int) or (isinstance(duration, str) and duration.isdigit())
     ):
-        return
+        return False, "duration 参数无效"
     if platform is None or platform.meta().name != "aiocqhttp":
         name = platform.meta().name if platform else None
-        logger.warning(f"[GsCore] 平台 {name} 暂不支持禁言")
-        return
+        reason = f"平台 {name} 暂不支持禁言"
+        logger.warning(f"[GsCore] {reason}")
+        return False, reason
     try:
         bot = cast("AiocqhttpAdapter", platform).get_client()
         await bot.set_group_ban(
@@ -621,5 +633,37 @@ async def execute_ban_user(platform: Platform | None, data: Any) -> None:
             user_id=int(user_id),
             duration=int(duration),
         )
+        return True, ""
     except Exception as e:
-        logger.warning(f"[GsCore] 禁言失败(aiocqhttp): {e}")
+        reason = str(e) or type(e).__name__
+        logger.warning(f"[GsCore] 禁言失败(aiocqhttp): {reason}")
+        return False, reason
+
+
+async def execute_kick_user(platform: Platform | None, data: Any) -> tuple[bool, str]:
+    """踢出群成员(对应 core 下发的 excute_kick_user 控制包).
+
+    返回 (是否成功, 失败原因).
+    """
+    if not isinstance(data, dict):
+        return False, "控制包参数无效"
+    user_id = data.get("user_id")
+    group_id = data.get("group_id")
+    if user_id is None or group_id is None:
+        return False, "缺少 user_id 或 group_id"
+    if platform is None or platform.meta().name != "aiocqhttp":
+        name = platform.meta().name if platform else None
+        reason = f"平台 {name} 暂不支持踢人"
+        logger.warning(f"[GsCore] {reason}")
+        return False, reason
+    try:
+        bot = cast("AiocqhttpAdapter", platform).get_client()
+        await bot.set_group_kick(
+            group_id=int(group_id),
+            user_id=int(user_id),
+        )
+        return True, ""
+    except Exception as e:
+        reason = str(e) or type(e).__name__
+        logger.warning(f"[GsCore] 踢人失败(aiocqhttp): {reason}")
+        return False, reason

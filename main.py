@@ -3,7 +3,7 @@
 职责(平台侧):
 - 插件生命周期: 加载即建立与 core 的 WS 连接, 卸载/重载时优雅断开;
 - 监听 AstrBot 全部消息事件, 转换为 MessageReceive 上报 core;
-- 监听平台元事件(进群/退群/戳一戳), 单独成包上报(见 meta_event.py);
+- 监听平台元事件(进群/退群/禁言/撤回/戳一戳), 单独成包上报(见 meta_event.py);
 - GSCORE_ONLY_PREFIXES 命中时拦截 AstrBot 后续 LLM 流程; 打开
   GSCORE_ONLY_PREFIXES_STRICT 后改为白名单: 只有命中前缀的消息才上报 core.
   前缀按纯前缀匹配(忽略大小写).
@@ -112,7 +112,7 @@ def _onebot_temp_group_id(event: AstrMessageEvent) -> str:
     PLUGIN_NAME,
     "KimigaiiWuyi",
     "用于链接SayuCore（早柚核心）的适配器！适用于多种游戏功能, 原神、星铁、绝区零、鸣朝、雀魂等游戏的最佳工具箱！",
-    "0.5.9",
+    "0.6.0",
 )
 class GsCoreAdapter(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:

@@ -3,9 +3,9 @@
 职责(协议侧, 不含任何平台事件监听):
 - 维护唯一 WS 连接: 建连/断线自动重连/优雅关闭;
 - 上报队列串行化发送(断连期间暂存, 重连后继续发出);
-- 下发分发: log 回显包 / excute_delete_message 控制包 / 普通消息;
-- recall_message_id 回执: 凡 MessageSend.echo 非空, 发送后必回执
-  (即便未拿到平台消息 id 也回 id=None, 让 core 立即结算该帧).
+- 下发分发: log 回显包 / 撤回·禁言·踢人控制包 / 普通消息;
+- recall_message_id 回执: 凡 MessageSend.echo 非空, 发送或执行控制包后必回执
+  (普通发送未拿到 id 回 id=None; 控制包成功回 "ok"、失败回 "__send_error__:<原因>").
 """
 
 import asyncio
@@ -28,6 +28,8 @@ from .models import MessageReceive, MessageSend
 from .send_utils import (
     aiocqhttp_send,
     del_msg,
+    execute_ban_user,
+    execute_kick_user,
     extra_group_id_from_content,
     gs_to_components,
     qqofficial_send,
@@ -186,15 +188,32 @@ class GsClient:
             f"【接收】[gsuid-core]: {msg.bot_id} - {msg.target_type} - {msg.target_id}"
         )
 
-        # 撤回控制包(单段 excute_delete_message): 短路到平台撤回 API,
-        # 不当普通消息发送, 避免误发空消息
-        if (
-            msg.content
-            and len(msg.content) == 1
-            and msg.content[0].type == "excute_delete_message"
-        ):
-            await del_msg(self.context, msg)
-            return
+        # 控制包(单段撤回/禁言/踢人): 短路到平台 API, 不当普通消息发送
+        if msg.content and len(msg.content) == 1:
+            ctrl_type = msg.content[0].type
+            if ctrl_type in {
+                "excute_delete_message",
+                "excute_ban_user",
+                "excute_kick_user",
+            }:
+                ok = False
+                reason = ""
+                try:
+                    if ctrl_type == "excute_delete_message":
+                        ok, reason = await del_msg(self.context, msg)
+                    elif ctrl_type == "excute_ban_user":
+                        platform = self.context.get_platform_inst(msg.bot_self_id)
+                        ok, reason = await execute_ban_user(platform, msg.content[0].data)
+                    else:
+                        platform = self.context.get_platform_inst(msg.bot_self_id)
+                        ok, reason = await execute_kick_user(platform, msg.content[0].data)
+                except Exception as exc:
+                    ok = False
+                    reason = str(exc) or type(exc).__name__
+                if msg.echo:
+                    result_id = "ok" if ok else f"__send_error__:{reason or '执行失败'}"
+                    await self._send_recall_receipt(msg, result_id)
+                return
 
         # 平台真实出站消息 id; 仅 aiocqhttp 直发路径会回传
         recall_id: str | list[str] | None = None
@@ -274,10 +293,16 @@ class GsClient:
         id 为 None 表示本帧未拿到平台消息id(core 会结算该帧但不计入返回);
         id 为 list 表示一帧被平台展开为多条消息, core 会 flatten 进扁平结果.
         """
+        is_direct = msg.target_type == "direct"
         receipt = MessageReceive(
             bot_id=msg.bot_id,
             bot_self_id=msg.bot_self_id,
-            user_id="",
+            user_type="direct" if is_direct else "group",
+            group_id=None if is_direct else (msg.target_id or None),
+            user_id=(msg.target_id or "") if is_direct else "",
+            sender={},
+            msg_id="",
+            user_pm=6,
             content=[
                 GsMessage(
                     type="recall_message_id",

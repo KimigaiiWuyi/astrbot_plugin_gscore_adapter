@@ -1,13 +1,15 @@
 """平台元事件(meta event)映射与上报构造.
 
-把 AstrBot 各平台适配器的通知类事件(进群/退群/戳一戳)统一映射为 gsuid_core
+把 AstrBot 各平台适配器的通知类事件(进群/退群/禁言/撤回/戳一戳)统一映射为 gsuid_core
 的 meta 命名约定, 由本模块构造 content=[Message('meta-<事件名>', data)] 的
 MessageReceive, 交回 main.py 上报, 最终由 core 的 `@sv.on_meta(...)` 触发器分发.
 
 约定(与 NoneBot2 参考实现 GenshinUID/meta_event.py 同口径):
-- 标准事件仅三种, data 字段跨平台统一, 插件侧用 `ev.get_meta(key)` 读取:
+- 标准事件仅五种, data 字段跨平台统一, 插件侧用 `ev.get_meta(key)` 读取:
   - user_join_group: user_id / group_id / operator_id (+平台补充字段)
-  - user_exit_group: user_id / group_id / operator_id (+平台补充字段)
+  - user_exit_group: user_id / group_id / kick / operator_id (+平台补充字段)
+  - group_ban:       user_id / group_id / duration(秒, 0=解除) / operator_id (+平台补充字段)
+  - group_recall:    user_id / group_id / message_id / operator_id
   - poke:            user_id(发起者) / target_id(被戳者) / group_id(仅群聊)
 - 每个平台一个 `_xxx_to_meta(event) -> Optional[MetaEvent]` 映射函数,
   返回 None 表示该事件无需作为 meta 上报(交由其它处理器或忽略).
@@ -66,13 +68,49 @@ def _aiocqhttp_to_meta(event: AstrMessageEvent) -> MetaEvent | None:
             },
         )
     if ntype == "group_decrease":
+        sub_type = str(raw_data.get("sub_type", "") or "")
         return MetaEvent(
             "user_exit_group",
             {
                 "user_id": _s(raw_data.get("user_id")),
                 "group_id": _s(raw_data.get("group_id")),
                 "operator_id": _s(raw_data.get("operator_id")),
-                "sub_type": raw_data.get("sub_type", ""),
+                "kick": sub_type in ("kick", "kick_me"),
+                "sub_type": sub_type,
+            },
+        )
+    if ntype == "group_ban":
+        user_id = _s(raw_data.get("user_id"))
+        if not user_id or user_id == "0":
+            return None
+        sub_type = str(raw_data.get("sub_type", "") or "")
+        raw_duration = raw_data.get("duration", 0)
+        if sub_type == "lift_ban" or isinstance(raw_duration, bool):
+            duration = 0
+        elif isinstance(raw_duration, int | float):
+            duration = int(raw_duration)
+        elif isinstance(raw_duration, str) and raw_duration.strip().isdigit():
+            duration = int(raw_duration.strip())
+        else:
+            duration = 0
+        return MetaEvent(
+            "group_ban",
+            {
+                "user_id": user_id,
+                "group_id": _s(raw_data.get("group_id")),
+                "operator_id": _s(raw_data.get("operator_id")),
+                "duration": duration,
+                "sub_type": sub_type,
+            },
+        )
+    if ntype == "group_recall":
+        return MetaEvent(
+            "group_recall",
+            {
+                "user_id": _s(raw_data.get("user_id")),
+                "group_id": _s(raw_data.get("group_id")),
+                "operator_id": _s(raw_data.get("operator_id")),
+                "message_id": _s(raw_data.get("message_id")),
             },
         )
     if ntype == "notify" and raw_data.get("sub_type") == "poke":
