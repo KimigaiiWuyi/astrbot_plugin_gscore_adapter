@@ -433,6 +433,18 @@ class GsCoreAdapter(Star):
             return str(data["message_id"])
         return ""
 
+    @staticmethod
+    def _normalize_at_target(qq: object, event: AstrMessageEvent) -> str:
+        """当 @ 目标等于机器人真实平台账号 self_id 时，归一化为上报 core 的 bot_self_id。"""
+        raw_target = str(qq) if qq is not None else ""
+        self_id_val = event.get_self_id()
+        self_id = str(self_id_val) if self_id_val is not None else ""
+        bot_self_id_val = event.get_platform_id() or self_id_val
+        bot_self_id = str(bot_self_id_val) if bot_self_id_val is not None else ""
+        if raw_target and self_id and raw_target == self_id and bot_self_id:
+            return bot_self_id
+        return raw_target
+
     async def _ob_dict_segs_to_gs(
         self,
         segs: list[object],
@@ -453,7 +465,12 @@ class GsCoreAdapter(Star):
                 if url:
                     items.append(GsMessage(type="image", data=str(url)))
             elif typ == "at" and "qq" in data:
-                items.append(GsMessage(type="at", data=str(data["qq"])))
+                items.append(
+                    GsMessage(
+                        type="at",
+                        data=self._normalize_at_target(data["qq"], event),
+                    )
+                )
             elif typ == "json":
                 raw = data["data"] if "data" in data else data
                 items.extend(self._convert_card(Json(data=raw)))
@@ -568,7 +585,12 @@ class GsCoreAdapter(Star):
         if isinstance(msg, Plain):
             return [GsMessage(type="text", data=msg.text)]
         if isinstance(msg, At):
-            return [GsMessage(type="at", data=str(msg.qq))]
+            return [
+                GsMessage(
+                    type="at",
+                    data=self._normalize_at_target(msg.qq, event),
+                )
+            ]
         if isinstance(msg, Forward):
             return [await self._forward_to_node(msg, event)]
         if isinstance(msg, (Node, Nodes)):
