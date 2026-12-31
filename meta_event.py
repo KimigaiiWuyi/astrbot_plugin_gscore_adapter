@@ -150,7 +150,11 @@ def build_meta_receive(
     if result is None:
         return None
 
-    data = result.data
+    data = dict(result.data)
+    if result.event_name == "poke":
+        self_id = _s(event.get_self_id())
+        if self_id and data.get("target_id") == self_id and bot_self_id:
+            data["target_id"] = str(bot_self_id)
     group_id = data.get("group_id") or None
     user_id = data.get("user_id") or ""
 
